@@ -77,4 +77,4 @@ class DomainStatsResponse(BaseModel):
 
 class HealthResponse(BaseModel):
     status: str
-    collection: str
+    index: str

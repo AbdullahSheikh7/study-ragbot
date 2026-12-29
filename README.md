@@ -2,11 +2,11 @@
 
 A simple, code-focused Retrieval-Augmented Generation (RAG) app for any domain.
 
-- **Backend:** FastAPI + Chroma + Gemini (via the OpenAI Agents SDK and Gemini's OpenAI-compatible endpoint)
+- **Backend:** FastAPI + Pinecone + Gemini (via the OpenAI Agents SDK and Gemini's OpenAI-compatible endpoint)
 - **Frontend:** Streamlit
 - **Packaging:** `uv`
 
-Documents are chunked, embedded with Gemini, and stored in Chroma per domain. Questions are answered using only chunks retrieved from the selected domain.
+Documents are chunked, embedded with Gemini, and stored in Pinecone cloud vector database per domain (each domain is a Pinecone namespace). Questions are answered using only chunks retrieved from the selected domain.
 
 ---
 
@@ -15,6 +15,7 @@ Documents are chunked, embedded with Gemini, and stored in Chroma per domain. Qu
 - Python **3.13+**
 - [`uv`](https://docs.astral.sh/uv/) installed
 - A Gemini API key from [Google AI Studio](https://aistudio.google.com/)
+- A Pinecone account and API key (the index is created automatically if missing; see step 2)
 
 Install `uv` if you don't have it:
 
@@ -44,13 +45,20 @@ Copy the example file and edit it:
 cp .env.example .env
 ```
 
-Open `.env` and set at least these two values:
+Open `.env` and set these values:
 
 ```dotenv
+PINECONE_API_KEY=your-pinecone-api-key
+PINECONE_INDEX_NAME=ragbot
 GEMINI_API_KEY=your-gemini-api-key
 API_KEY=change-me-to-a-long-random-secret
 ```
 
+- `PINECONE_API_KEY` is the Pinecone API key used by the backend to access Pinecone cloud.
+- `PINECONE_INDEX_NAME` is the Pinecone index name (default `ragbot`). On first storage request, the backend checks whether it exists. If not, it automatically creates a **serverless cosine index** with:
+  - **Dimension:** `EMBEDDING_DIMENSION` (default `3072`, matching `gemini-embedding-001`)
+  - **Cloud/region:** `PINECONE_CLOUD` (default `aws`) and `PINECONE_REGION` (default `us-east-1`)
+  - If the index already exists, it is reused as-is. Make sure an existing index has the right dimension and cosine metric.
 - `API_KEY` is the app's own secret for the `X-API-Key` header. It is optional for local use: if left empty, the backend starts normally and disables API-key authentication, so leave the sidebar **Backend API key** empty too. Set it to a strong secret before exposing the backend publicly.
 - `GEMINI_API_KEY` is **optional on the backend**. It is only used by the backend to call Gemini. If you leave it empty here, enter the key in the Streamlit sidebar **Gemini API key** field instead; the UI forwards it to the backend in the `X-Gemini-API-Key` header.
 
@@ -63,13 +71,14 @@ GEMINI_MODEL=gemini-2.5-flash-lite
 GEMINI_BASE_URL=https://generativelanguage.googleapis.com/v1beta/openai/
 EMBEDDING_MODEL=gemini-embedding-001
 
-# Local Chroma by default
-CHROMA_URL=
-CHROMA_PATH=.chroma
-CHROMA_COLLECTION=rag_documents
+PINECONE_API_KEY=
+PINECONE_INDEX_NAME=ragbot
+PINECONE_CLOUD=aws
+PINECONE_REGION=us-east-1
+EMBEDDING_DIMENSION=3072
 ```
 
-Leave `CHROMA_URL` empty to use local Chroma stored in `.chroma/`.
+Pinecone is always used as a cloud service; there is no local database fallback. If `PINECONE_API_KEY` is empty, the server still starts, and storage endpoints return a clear `503` error until the key is configured.
 
 ---
 
@@ -94,7 +103,7 @@ Alternative production-style run:
 uv run fastapi run main.py
 ```
 
-> Run the backend from the project root so `.env` and `.chroma/` resolve correctly.
+> Run the backend from the project root so `.env` resolves correctly.
 
 ### API overview
 
@@ -160,7 +169,7 @@ The sidebar also shows `Indexed in '<domain>': N chunks from M file(s)` so you c
 uv run pytest -q
 ```
 
-The tests mock Gemini and Chroma, so no real API key or network access is required.
+The tests mock Gemini and use an in-memory fake Pinecone index, so no real API keys or network access are required.
 
 ---
 
@@ -170,9 +179,8 @@ Streamlit Cloud hosts **only the UI**. The FastAPI backend must be deployed sepa
 
 ### Backend
 
-- Deploy FastAPI on a host with persistent storage, or point `CHROMA_URL` at a hosted Chroma server.
-- Otherwise `.chroma/` will be lost when the backend restarts or redeploys.
-- Set `GEMINI_API_KEY`, `API_KEY` (strongly recommended for public deployments), and any other settings as environment variables.
+- Set `PINECONE_API_KEY`, `PINECONE_INDEX_NAME`, `GEMINI_API_KEY`, `API_KEY` (strongly recommended for public deployments), and any other settings as environment variables.
+- Because Pinecone is hosted cloud storage, data persists across backend restarts and multiple backend replicas.
 
 ### Streamlit UI on Streamlit Community Cloud
 
@@ -191,7 +199,10 @@ The UI reads `RAGBOT_API_URL`, `RAGBOT_API_KEY`, and `GEMINI_API_KEY` from Strea
 ## Troubleshooting
 
 - **"I couldn't find relevant information in this domain yet..."**  
-  Chroma has no chunks for that domain. Check the sidebar stats, make sure ingestion succeeded, and confirm the question uses the exact same domain as ingestion.
+  Pinecone has no chunks in that namespace/domain. Check the sidebar stats, make sure ingestion succeeded, and confirm the question uses the exact same domain as ingestion.
+
+- **`HTTP 503` saying Pinecone is not configured or the index could not be opened/created**  
+  Check `PINECONE_API_KEY`, `PINECONE_INDEX_NAME`, `PINECONE_CLOUD`, `PINECONE_REGION`, and `EMBEDDING_DIMENSION` in the backend `.env`. The backend creates a missing index automatically; if creation fails, check your Pinecone plan/region and API key permissions. An existing index must have dimension `3072` with metric `cosine`.
 
 - **`HTTP 401` from the backend**  
   The **Backend API key** in the Streamlit sidebar does not match `API_KEY` in the backend `.env`. Leave both empty only if you intend to disable authentication.
@@ -206,7 +217,7 @@ The UI reads `RAGBOT_API_URL`, `RAGBOT_API_KEY`, and `GEMINI_API_KEY` from Strea
   When deployed, `RAGBOT_API_URL` must be the backend's public URL, not `127.0.0.1`. Both services must be able to talk to each other.
 
 - **Data disappears after deployment**  
-  Local Chroma files were wiped (ephemeral filesystem) or requests hit a different backend instance. Use persistent storage or a hosted Chroma via `CHROMA_URL`.
+  Verify all backend instances use the same Pinecone index and domain/namespace. Also check you are not accidentally pointing at a different `PINECONE_INDEX_NAME`.
 
 ---
 
@@ -217,7 +228,7 @@ app/
   api.py       FastAPI routes and app factory
   agent.py     Gemini-backed Agents SDK model and streaming
   config.py    Environment settings
-  rag.py       Document parsing, chunking, embeddings, Chroma storage
+  rag.py       Document parsing, chunking, embeddings, Pinecone storage
   schemas.py   Pydantic request/response models
   limits.py    Rate limiting, concurrency, TTL cache
   ui.py        Streamlit frontend

@@ -31,8 +31,9 @@ from .rag import (
     EmbeddingClient,
     RagStore,
     RetrievedChunk,
+    StoreError,
     build_chunks,
-    create_chroma_client,
+    create_pinecone_index,
 )
 from .schemas import (
     ChatRequest,
@@ -175,12 +176,9 @@ async def _build_runtime(settings: Settings) -> tuple[Runtime, AsyncOpenAI]:
             settings.embedding_model,
             settings.embedding_batch_size,
         )
-        chroma = await asyncio.to_thread(create_chroma_client, settings)
-        store = await asyncio.to_thread(
-            RagStore,
-            chroma,
-            settings.chroma_collection,
-            embedder.embed,
+        store = RagStore(
+            embedder=embedder.embed,
+            index_factory=lambda: create_pinecone_index(settings),
         )
         agent = RAGAgent(
             client,
@@ -295,6 +293,8 @@ def _to_http_error(
 ) -> HTTPException:
     if isinstance(exc, HTTPException):
         return exc
+    if isinstance(exc, StoreError):
+        return HTTPException(status_code=503, detail=str(exc))
     if isinstance(exc, RateLimitError):
         return HTTPException(
             status_code=429,
@@ -388,7 +388,7 @@ async def health(request: Request) -> HealthResponse:
     runtime: Runtime = request.app.state.runtime
     return HealthResponse(
         status="ok",
-        collection=runtime.settings.chroma_collection,
+        index=runtime.settings.pinecone_index_name,
     )
 
 
@@ -641,7 +641,7 @@ def create_app(settings: Settings | None = None, *, runtime: Runtime | None = No
     application = FastAPI(
         title="ragbot",
         version="0.1.0",
-        description="Domain-scoped RAG API with Chroma, OpenAI Agents SDK and FastAPI.",
+        description="Domain-scoped RAG API with Pinecone, OpenAI Agents SDK and FastAPI.",
         lifespan=lifespan,
     )
 

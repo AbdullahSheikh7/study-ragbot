@@ -106,7 +106,7 @@ def test_health_and_auth():
     with client:
         assert client.get("/health").json() == {
             "status": "ok",
-            "collection": "rag_documents",
+            "index": "ragbot",
         }
         payload = {"question": "What is a cell?", "domain": "biology"}
         assert client.post("/chat", json=payload).status_code == 401
@@ -394,3 +394,15 @@ def test_empty_api_key_disables_auth_and_allows_keyless_requests():
             files=[("files", ("notes.txt", b"Cells are the basic unit of life.", "text/plain"))],
         )
         assert ingest.status_code == 200
+
+
+def test_app_starts_without_pinecone_key_and_reports_configuration_error():
+    settings = make_settings(
+        api_key="", gemini_api_key="", pinecone_api_key=""
+    )
+    app = create_app(settings)
+    with TestClient(app) as client:
+        assert client.get("/health").json() == {"status": "ok", "index": "ragbot"}
+        response = client.get("/stats", params={"domain": "biology"})
+        assert response.status_code == 503
+        assert "PINECONE_API_KEY" in response.json()["detail"]

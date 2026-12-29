@@ -1,12 +1,22 @@
+import copy
 import hashlib
 import math
 import re
+from types import SimpleNamespace
 
-import chromadb
 import pytest
+from pinecone.errors import NotFoundError
 
 from app.config import Settings
-from app.rag import Chunk, DocumentError, RagStore, chunk_document, split_text
+from app.rag import (
+    Chunk,
+    DocumentError,
+    RagStore,
+    StoreError,
+    chunk_document,
+    create_pinecone_index,
+    split_text,
+)
 
 DIM = 64
 
@@ -24,10 +34,102 @@ async def fake_embedder(texts: list[str]) -> list[list[float]]:
     return [_embed_one(text) for text in texts]
 
 
+def _cosine(left: list[float], right: list[float]) -> float:
+    dot = sum(a * b for a, b in zip(left, right))
+    left_norm = math.sqrt(sum(a * a for a in left))
+    right_norm = math.sqrt(sum(b * b for b in right))
+    if not left_norm or not right_norm:
+        return 0.0
+    return dot / (left_norm * right_norm)
+
+
+class FakeIndex:
+    """In-memory stand-in for a Pinecone Index."""
+
+    def __init__(self) -> None:
+        self.namespaces: dict[str, dict[str, dict]] = {}
+
+    def upsert(self, *, vectors, namespace: str = "", **kwargs) -> None:
+        bucket = self.namespaces.setdefault(namespace, {})
+        for vector in vectors:
+            bucket[vector["id"]] = {
+                "values": list(vector["values"]),
+                "metadata": copy.deepcopy(vector.get("metadata") or {}),
+            }
+
+    def delete(self, *, ids=None, delete_all=False, filter=None, namespace: str = "", **kwargs) -> None:
+        if namespace not in self.namespaces:
+            raise NotFoundError("Namespace not found")
+        bucket = self.namespaces.get(namespace)
+        if not bucket:
+            return
+        if delete_all:
+            self.namespaces[namespace] = {}
+            return
+        if ids:
+            for vector_id in ids:
+                bucket.pop(vector_id, None)
+            return
+        if filter and isinstance(filter.get("source"), dict):
+            source = filter["source"].get("$eq")
+            for vector_id, item in list(bucket.items()):
+                if item["metadata"].get("source") == source:
+                    bucket.pop(vector_id, None)
+
+    def query(self, *, vector, top_k: int, namespace: str = "", include_metadata=False, **kwargs):
+        if namespace not in self.namespaces:
+            raise NotFoundError("Namespace not found")
+        bucket = self.namespaces.get(namespace, {})
+        matches = []
+        for vector_id, item in bucket.items():
+            metadata = copy.deepcopy(item["metadata"]) if include_metadata else None
+            matches.append(
+                SimpleNamespace(
+                    id=vector_id,
+                    score=_cosine(vector, item["values"]),
+                    metadata=metadata,
+                )
+            )
+        matches.sort(key=lambda match: match.score, reverse=True)
+        return SimpleNamespace(matches=matches[:top_k])
+
+    def list(self, *, namespace: str = "", limit=None, **kwargs):
+        if namespace not in self.namespaces:
+            raise NotFoundError("Namespace not found")
+        ids = list(self.namespaces.get(namespace, {}))
+        page_size = limit or 100
+        for start in range(0, len(ids), page_size):
+            yield SimpleNamespace(
+                vectors=[
+                    SimpleNamespace(id=vector_id)
+                    for vector_id in ids[start : start + page_size]
+                ]
+            )
+
+    def fetch(self, *, ids, namespace: str = "", **kwargs):
+        if namespace not in self.namespaces:
+            raise NotFoundError("Namespace not found")
+        bucket = self.namespaces.get(namespace, {})
+        return SimpleNamespace(
+            vectors={
+                vector_id: SimpleNamespace(
+                    id=vector_id,
+                    metadata=copy.deepcopy(bucket[vector_id]["metadata"]),
+                )
+                for vector_id in ids
+                if vector_id in bucket
+            }
+        )
+
+
 @pytest.fixture
-def store(tmp_path):
-    client = chromadb.PersistentClient(path=str(tmp_path / "chroma"))
-    return RagStore(client, "test_documents", fake_embedder)
+def index():
+    return FakeIndex()
+
+
+@pytest.fixture
+def store(index):
+    return RagStore(index, fake_embedder)
 
 
 def test_split_text_uses_overlap_and_progress():
@@ -64,11 +166,11 @@ def test_chunk_document_rejects_bad_input():
         chunk_document("empty.txt", b"   \n\n", settings)
 
 
-async def test_index_is_idempotent_and_replaces_stale_chunks(store):
+async def test_index_is_idempotent_and_replaces_stale_chunks(store, index):
     original = Chunk("cells are the basic unit of life", "biology.txt", None, 0)
     assert await store.index_chunks("biology", [original]) == 1
     assert await store.index_chunks("biology", [original]) == 1
-    assert store.collection.count() == 1
+    assert len(index.namespaces["biology"]) == 1
 
     three_chunks = [
         Chunk("one", "biology.txt", None, 0),
@@ -76,11 +178,14 @@ async def test_index_is_idempotent_and_replaces_stale_chunks(store):
         Chunk("three", "biology.txt", None, 2),
     ]
     assert await store.index_chunks("biology", three_chunks) == 3
-    assert store.collection.count() == 3
+    assert len(index.namespaces["biology"]) == 3
 
     replacement = [Chunk("replacement text", "biology.txt", None, 0)]
     assert await store.index_chunks("biology", replacement) == 1
-    assert store.collection.count() == 1
+    assert len(index.namespaces["biology"]) == 1
+
+    stored = next(iter(index.namespaces["biology"].values()))
+    assert stored["metadata"]["text"] == "replacement text"
 
 
 async def test_search_filters_by_domain_and_returns_sources(store):
@@ -91,7 +196,7 @@ async def test_search_filters_by_domain_and_returns_sources(store):
     )
     await store.index_chunks(
         "physics",
-        [Chunk(shared_text, "physics.txt", None, 0)],
+        [Chunk("newton laws describe motion and forces", "physics.txt", None, 0)],
     )
 
     biology = await store.search("biology", "How does photosynthesis use sunlight?", 4)
@@ -107,5 +212,100 @@ async def test_search_filters_by_domain_and_returns_sources(store):
     assert len(physics) == 1
     assert physics[0].source == "physics.txt"
     assert physics[0].page is None
+    assert physics[0].chunk_index == 0
 
     assert missing == []
+
+
+async def test_domain_stats_counts_vectors_and_unique_sources(store):
+    await store.index_chunks(
+        "biology",
+        [
+            Chunk("one", "a.txt", None, 0),
+            Chunk("two", "a.txt", None, 1),
+            Chunk("three", "b.txt", None, 0),
+        ],
+    )
+    await store.index_chunks("physics", [Chunk("four", "c.txt", None, 0)])
+
+    assert await store.domain_stats("biology") == (3, 2)
+    assert await store.domain_stats("physics") == (1, 1)
+    assert await store.domain_stats("history") == (0, 0)
+
+
+def test_pinecone_index_requires_api_key_configuration():
+    with pytest.raises(StoreError, match="PINECONE_API_KEY"):
+        create_pinecone_index(Settings(_env_file=None, pinecone_api_key=""))
+
+
+def test_create_pinecone_index_creates_missing_index(monkeypatch):
+    import app.rag as rag_module
+
+    calls = []
+
+    class FakePinecone:
+        def __init__(self, api_key):
+            calls.append(("init", api_key))
+
+        def has_index(self, name):
+            calls.append(("has", name))
+            return False
+
+        def create_index(self, **kwargs):
+            calls.append(("create", kwargs))
+            return object()
+
+        def index(self, name):
+            calls.append(("index", name))
+            return "opened-index"
+
+    monkeypatch.setattr(rag_module, "Pinecone", FakePinecone)
+    settings = Settings(
+        _env_file=None,
+        pinecone_api_key="pinecone-key",
+        pinecone_index_name="ragbot",
+        pinecone_cloud="gcp",
+        pinecone_region="us-central1",
+        embedding_dimension=768,
+    )
+
+    assert rag_module.create_pinecone_index(settings) == "opened-index"
+    assert calls[0] == ("init", "pinecone-key")
+    assert calls[1] == ("has", "ragbot")
+    create_call = calls[2][1]
+    assert create_call["name"] == "ragbot"
+    assert create_call["dimension"] == 768
+    assert create_call["metric"] == "cosine"
+    assert create_call["spec"]["cloud"] == "gcp"
+    assert create_call["spec"]["region"] == "us-central1"
+    assert calls[-1] == ("index", "ragbot")
+
+
+def test_create_pinecone_index_reuses_existing_index(monkeypatch):
+    import app.rag as rag_module
+
+    calls = []
+
+    class FakePinecone:
+        def __init__(self, api_key):
+            pass
+
+        def has_index(self, name):
+            calls.append(("has", name))
+            return True
+
+        def create_index(self, **kwargs):
+            calls.append(("create", kwargs))
+            return object()
+
+        def index(self, name):
+            calls.append(("index", name))
+            return "opened-index"
+
+    monkeypatch.setattr(rag_module, "Pinecone", FakePinecone)
+    settings = Settings(
+        _env_file=None, pinecone_api_key="pinecone-key", pinecone_index_name="ragbot"
+    )
+
+    assert rag_module.create_pinecone_index(settings) == "opened-index"
+    assert calls == [("has", "ragbot"), ("index", "ragbot")]

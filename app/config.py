@@ -20,10 +20,13 @@ class Settings(BaseSettings):
     model_timeout_seconds: float = Field(default=60.0, gt=0)
     max_output_tokens: int = Field(default=700, ge=64)
 
-    # Chroma: set CHROMA_URL for a Chroma server, otherwise a local path is used.
-    chroma_url: str = ""
-    chroma_path: str = ".chroma"
-    chroma_collection: str = Field(default="rag_documents", min_length=3, max_length=512)
+    # Pinecone cloud vector database. If the configured index does not exist,
+    # the backend creates a serverless cosine index with these settings.
+    pinecone_api_key: str = ""
+    pinecone_index_name: str = Field(default="ragbot", min_length=1, max_length=512)
+    pinecone_cloud: str = "aws"
+    pinecone_region: str = "us-east-1"
+    embedding_dimension: int = Field(default=3072, ge=1)
 
     # Retrieval
     top_k: int = Field(default=4, ge=1, le=20)
