@@ -51,10 +51,10 @@ GEMINI_API_KEY=your-gemini-api-key
 API_KEY=change-me-to-a-long-random-secret
 ```
 
-- `GEMINI_API_KEY` is used **only by the backend** to call Gemini.
-- `API_KEY` is the app's own secret. Clients (the Streamlit UI or any HTTP client) must send it in the `X-API-Key` header.
+- `API_KEY` is the app's own secret for the `X-API-Key` header. It is optional for local use: if left empty, the backend starts normally and disables API-key authentication, so leave the sidebar **Backend API key** empty too. Set it to a strong secret before exposing the backend publicly.
+- `GEMINI_API_KEY` is **optional on the backend**. It is only used by the backend to call Gemini. If you leave it empty here, enter the key in the Streamlit sidebar **Gemini API key** field instead; the UI forwards it to the backend in the `X-Gemini-API-Key` header.
 
-> These two values must be different. Do not put `GEMINI_API_KEY` in the Streamlit UI.
+> Do not use `GEMINI_API_KEY` as the Backend API key. They are separate values.
 
 Defaults (already in `.env.example`):
 
@@ -98,7 +98,9 @@ uv run fastapi run main.py
 
 ### API overview
 
-All protected routes require the header `X-API-Key: <API_KEY>`.
+When `API_KEY` is set on the backend, all protected routes require the header `X-API-Key: <API_KEY>`. If `API_KEY` is empty, authentication is disabled and no `X-API-Key` header is needed.
+
+`/ingest`, `/chat`, and `/chat/stream` also need a Gemini API key. The backend uses `GEMINI_API_KEY` from `.env` if it is set; otherwise (or to override it) send the key in the `X-Gemini-API-Key` header. If neither is provided, the backend returns `400` with a clear message. `/stats` does not need a Gemini key.
 
 | Method | Path | Purpose |
 | --- | --- | --- |
@@ -136,14 +138,15 @@ Streamlit opens at **http://localhost:8501**.
 
 ### Using the UI
 
-1. In the sidebar, confirm **Backend API URL** is `http://127.0.0.1:8000`.
-2. Enter **Backend API key** = the `API_KEY` value from `.env`.
-3. Enter a **Domain** (for example `biology`). Use lowercase letters, numbers, `-`, or `_`.
-4. Upload `.txt`, `.md`, or `.pdf` files.
-5. Click **Ingest documents** and wait for:
+1. In the sidebar, confirm **Backend API URL** = `http://127.0.0.1:8000` (default; override it with `RAGBOT_API_URL` in Streamlit secrets or environment variables).
+2. Enter **Backend API key** = the `API_KEY` value from `.env` (leave empty if `API_KEY` is not set on the backend).
+3. Enter **Gemini API key** if `GEMINI_API_KEY` is not set on the backend. If it is set on the backend, you can leave this empty.
+4. Enter a **Domain** (for example `biology`). Use lowercase letters, numbers, `-`, or `_`.
+5. Upload `.txt`, `.md`, or `.pdf` files.
+6. Click **Ingest documents** and wait for:
    `Indexed N chunks from X file(s) into 'biology'.`
-6. Ask questions in the chat. Use the same domain as the ingested documents.
-7. Answers include a **Sources** section showing the retrieved files/pages.
+7. Ask questions in the chat. Use the same domain as the ingested documents.
+8. Answers include a **Sources** section showing the retrieved files/pages.
 
 The sidebar also shows `Indexed in '<domain>': N chunks from M file(s)` so you can verify that the domain isn't empty.
 
@@ -169,7 +172,7 @@ Streamlit Cloud hosts **only the UI**. The FastAPI backend must be deployed sepa
 
 - Deploy FastAPI on a host with persistent storage, or point `CHROMA_URL` at a hosted Chroma server.
 - Otherwise `.chroma/` will be lost when the backend restarts or redeploys.
-- Set `GEMINI_API_KEY`, `API_KEY`, and any other settings as environment variables.
+- Set `GEMINI_API_KEY`, `API_KEY` (strongly recommended for public deployments), and any other settings as environment variables.
 
 ### Streamlit UI on Streamlit Community Cloud
 
@@ -178,9 +181,10 @@ Set these in **App settings → Secrets** (`.streamlit/secrets.toml` locally, al
 ```toml
 RAGBOT_API_URL = "https://your-fastapi-backend-url"
 RAGBOT_API_KEY = "the API_KEY from the backend"
+GEMINI_API_KEY = "your-gemini-api-key"
 ```
 
-The UI reads `RAGBOT_API_URL` and `RAGBOT_API_KEY` from Streamlit secrets first, then from environment variables. The default API URL falls back to `http://127.0.0.1:8000`, which only works when Streamlit and FastAPI run on the same machine.
+The UI reads `RAGBOT_API_URL`, `RAGBOT_API_KEY`, and `GEMINI_API_KEY` from Streamlit secrets first, then from environment variables. If `RAGBOT_API_URL` is not set, the **Backend API URL** field defaults to `http://127.0.0.1:8000`. `GEMINI_API_KEY` is optional in Streamlit if your FastAPI backend already has it set.
 
 ---
 
@@ -190,7 +194,13 @@ The UI reads `RAGBOT_API_URL` and `RAGBOT_API_KEY` from Streamlit secrets first,
   Chroma has no chunks for that domain. Check the sidebar stats, make sure ingestion succeeded, and confirm the question uses the exact same domain as ingestion.
 
 - **`HTTP 401` from the backend**  
-  The **Backend API key** in the Streamlit sidebar does not match `API_KEY` in the backend `.env`.
+  The **Backend API key** in the Streamlit sidebar does not match `API_KEY` in the backend `.env`. Leave both empty only if you intend to disable authentication.
+
+- **`HTTP 400` saying Gemini API key is required**  
+  Set `GEMINI_API_KEY` in the backend `.env`, or enter the Gemini API key in the Streamlit sidebar.
+
+- **`HTTP 502` saying the Gemini API key is invalid or not authorized**  
+  Check the Gemini API key in the sidebar or backend `.env`. Do not paste the Gemini key into the Backend API key field.
 
 - **Backend unreachable from Streamlit**  
   When deployed, `RAGBOT_API_URL` must be the backend's public URL, not `127.0.0.1`. Both services must be able to talk to each other.

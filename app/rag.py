@@ -202,17 +202,30 @@ class RagStore:
         )
         self.embedder = embedder
 
-    async def index_chunks(self, domain: str, chunks: list[Chunk]) -> int:
+    async def index_chunks(
+        self,
+        domain: str,
+        chunks: list[Chunk],
+        embedder: Callable[[list[str]], Awaitable[list[list[float]]]] | None = None,
+    ) -> int:
         by_source: dict[str, list[Chunk]] = defaultdict(list)
         for chunk in chunks:
             by_source[chunk.source].append(chunk)
 
         total = 0
         for source, source_chunks in by_source.items():
-            total += await self.replace_source(domain, source, source_chunks)
+            total += await self.replace_source(
+                domain, source, source_chunks, embedder=embedder
+            )
         return total
 
-    async def replace_source(self, domain: str, source: str, chunks: list[Chunk]) -> int:
+    async def replace_source(
+        self,
+        domain: str,
+        source: str,
+        chunks: list[Chunk],
+        embedder: Callable[[list[str]], Awaitable[list[list[float]]]] | None = None,
+    ) -> int:
         if not chunks:
             return 0
 
@@ -226,7 +239,10 @@ class RagStore:
             }
             for c in chunks
         ]
-        embeddings = await self.embedder([c.text for c in chunks])
+        active_embedder = embedder or self.embedder
+        if active_embedder is None:
+            raise RuntimeError("No embedding provider configured")
+        embeddings = await active_embedder([c.text for c in chunks])
         documents = [c.text for c in chunks]
 
         def write() -> None:
@@ -264,8 +280,17 @@ class RagStore:
         }
         return len(ids), len(sources)
 
-    async def search(self, domain: str, query: str, top_k: int) -> list[RetrievedChunk]:
-        query_vector = (await self.embedder([query]))[0]
+    async def search(
+        self,
+        domain: str,
+        query: str,
+        top_k: int,
+        embedder: Callable[[list[str]], Awaitable[list[list[float]]]] | None = None,
+    ) -> list[RetrievedChunk]:
+        active_embedder = embedder or self.embedder
+        if active_embedder is None:
+            raise RuntimeError("No embedding provider configured")
+        query_vector = (await active_embedder([query]))[0]
         result = await asyncio.to_thread(
             self.collection.query,
             query_embeddings=[query_vector],

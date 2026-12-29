@@ -4,6 +4,7 @@ import json
 import logging
 import math
 import secrets
+from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -80,6 +81,75 @@ class SlotLease:
             self._semaphore.release()
 
 
+class RequestGemini:
+    __slots__ = ("embedder", "agent", "_client", "_closed")
+
+    def __init__(
+        self,
+        embedder: Callable[[list[str]], Awaitable[list[list[float]]]] | None,
+        agent: RAGAgent,
+        client: AsyncOpenAI | None = None,
+    ) -> None:
+        self.embedder = embedder
+        self.agent = agent
+        self._client = client
+        self._closed = False
+
+    async def aclose(self) -> None:
+        if self._client is not None and not self._closed:
+            self._closed = True
+            await self._client.close()
+
+
+def _make_gemini_resources(
+    settings: Settings, api_key: str
+) -> RequestGemini:
+    client = AsyncOpenAI(
+        api_key=api_key,
+        base_url=settings.gemini_base_url,
+        timeout=settings.model_timeout_seconds,
+    )
+    embedder = EmbeddingClient(
+        client,
+        settings.embedding_model,
+        settings.embedding_batch_size,
+    )
+    agent = RAGAgent(
+        client,
+        settings.gemini_model,
+        settings.model_timeout_seconds,
+        settings.max_output_tokens,
+    )
+    return RequestGemini(embedder.embed, agent, client)
+
+
+def _request_gemini(
+    runtime: Runtime, header_key: str | None
+) -> RequestGemini:
+    settings = runtime.settings
+    requested = (header_key or "").strip()
+    env_key = settings.gemini_api_key.strip()
+    key = requested or env_key
+    if not key:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Gemini API key is required. Set GEMINI_API_KEY on the backend "
+                "or enter it in the sidebar."
+            ),
+        )
+    if key == env_key:
+        return RequestGemini(None, runtime.agent)
+    return _make_gemini_resources(settings, key)
+
+
+async def _release_stream_resources(
+    lease: SlotLease, resources: RequestGemini
+) -> None:
+    lease.release()
+    await resources.aclose()
+
+
 def _make_runtime(settings: Settings, store, agent) -> Runtime:
     return Runtime(
         settings=settings,
@@ -95,7 +165,7 @@ async def _build_runtime(settings: Settings) -> tuple[Runtime, AsyncOpenAI]:
     # Gemini exposes OpenAI-compatible chat and embedding endpoints. The Agents SDK
     # uses this client as transport; no OpenAI key or OpenAI model is involved.
     client = AsyncOpenAI(
-        api_key=settings.gemini_api_key,
+        api_key=settings.gemini_api_key.strip() or "unused",
         base_url=settings.gemini_base_url,
         timeout=settings.model_timeout_seconds,
     )
@@ -125,13 +195,11 @@ async def _build_runtime(settings: Settings) -> tuple[Runtime, AsyncOpenAI]:
 
 
 def _validate_settings(settings: Settings) -> None:
-    missing = []
-    if not settings.gemini_api_key.strip():
-        missing.append("GEMINI_API_KEY")
     if not settings.api_key.strip():
-        missing.append("API_KEY")
-    if missing:
-        raise RuntimeError(f"Missing required environment variable(s): {', '.join(missing)}")
+        logger.warning(
+            "API_KEY is empty; backend API-key authentication is disabled. "
+            "Set API_KEY in .env before exposing the backend publicly."
+        )
 
 
 async def require_api_key(
@@ -139,11 +207,11 @@ async def require_api_key(
     x_api_key: Annotated[str | None, Header(alias="X-API-Key")] = None,
 ) -> str:
     runtime: Runtime = request.app.state.runtime
-    expected = runtime.settings.api_key
-    if (
-        not x_api_key
-        or not expected
-        or not secrets.compare_digest(x_api_key.encode("utf-8"), expected.encode("utf-8"))
+    expected = runtime.settings.api_key.strip()
+    if not expected:
+        return ""
+    if not x_api_key or not secrets.compare_digest(
+        x_api_key.encode("utf-8"), expected.encode("utf-8")
     ):
         raise HTTPException(
             status_code=401,
@@ -246,8 +314,8 @@ def _to_http_error(
     if isinstance(exc, AuthenticationError):
         logger.error("Model provider authentication failed", exc_info=exc)
         return HTTPException(
-            status_code=503,
-            detail="The model service is not configured correctly.",
+            status_code=502,
+            detail="The Gemini API key is invalid or not authorized.",
         )
     if isinstance(exc, APIStatusError):
         logger.warning("Model provider error (status %s): %s", exc.status_code, exc)
@@ -269,6 +337,8 @@ def _to_http_error(
 
 
 def _stream_error_detail(exc: Exception) -> str:
+    if isinstance(exc, AuthenticationError):
+        return "The Gemini API key is invalid or not authorized."
     if isinstance(exc, RateLimitError):
         return "The model provider rate limit was reached. Please retry shortly."
     if isinstance(exc, (APITimeoutError, ModelTimeoutError)):
@@ -327,6 +397,7 @@ async def ingest(
     domain: Annotated[str, Form()],
     files: Annotated[list[UploadFile], File()],
     _api_key: Annotated[str, Depends(require_api_key)],
+    x_gemini_api_key: Annotated[str | None, Header(alias="X-Gemini-API-Key")] = None,
 ) -> IngestResponse:
     runtime: Runtime = request.app.state.runtime
     settings = runtime.settings
@@ -364,13 +435,21 @@ async def ingest(
     except DocumentError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    resources = _request_gemini(runtime, x_gemini_api_key)
     try:
-        indexed = await runtime.store.index_chunks(normalized_domain, chunks)
+        if resources.embedder is None:
+            indexed = await runtime.store.index_chunks(normalized_domain, chunks)
+        else:
+            indexed = await runtime.store.index_chunks(
+                normalized_domain, chunks, embedder=resources.embedder
+            )
     except Exception as exc:
         raise _to_http_error(
             exc,
             generic_detail="Could not index the documents. Check the backend logs and try again.",
         ) from exc
+    finally:
+        await resources.aclose()
 
     runtime.cache.clear()
     return IngestResponse(
@@ -406,6 +485,7 @@ async def chat(
     payload: ChatRequest,
     request: Request,
     api_key: Annotated[str, Depends(require_api_key)],
+    x_gemini_api_key: Annotated[str | None, Header(alias="X-Gemini-API-Key")] = None,
 ) -> ChatResponse:
     runtime: Runtime = request.app.state.runtime
     settings = runtime.settings
@@ -417,13 +497,23 @@ async def chat(
             return cached.model_copy(update={"cached": True})
 
     lease = await _acquire_slot(runtime)
+    resources: RequestGemini | None = None
     try:
-        chunks = await runtime.store.search(payload.domain, payload.question, settings.top_k)
+        resources = _request_gemini(runtime, x_gemini_api_key)
+        if resources.embedder is None:
+            chunks = await runtime.store.search(payload.domain, payload.question, settings.top_k)
+        else:
+            chunks = await runtime.store.search(
+                payload.domain,
+                payload.question,
+                settings.top_k,
+                embedder=resources.embedder,
+            )
         if not chunks:
             return ChatResponse(answer=NO_CONTEXT_ANSWER)
 
         answer = (
-            await runtime.agent.answer(
+            await resources.agent.answer(
                 payload.question,
                 chunks,
                 history,
@@ -440,6 +530,8 @@ async def chat(
     except Exception as exc:
         raise _to_http_error(exc) from exc
     finally:
+        if resources is not None:
+            await resources.aclose()
         lease.release()
 
 
@@ -447,6 +539,7 @@ async def chat_stream(
     payload: ChatRequest,
     request: Request,
     api_key: Annotated[str, Depends(require_api_key)],
+    x_gemini_api_key: Annotated[str | None, Header(alias="X-Gemini-API-Key")] = None,
 ) -> StreamingResponse:
     runtime: Runtime = request.app.state.runtime
     settings = runtime.settings
@@ -458,13 +551,26 @@ async def chat_stream(
             return _sse_response(_replay_events(cached, cached=True))
 
     lease = await _acquire_slot(runtime)
+    resources: RequestGemini | None = None
     try:
-        chunks = await runtime.store.search(payload.domain, payload.question, settings.top_k)
+        resources = _request_gemini(runtime, x_gemini_api_key)
+        if resources.embedder is None:
+            chunks = await runtime.store.search(payload.domain, payload.question, settings.top_k)
+        else:
+            chunks = await runtime.store.search(
+                payload.domain,
+                payload.question,
+                settings.top_k,
+                embedder=resources.embedder,
+            )
     except Exception as exc:
+        if resources is not None:
+            await resources.aclose()
         lease.release()
         raise _to_http_error(exc) from exc
 
     if not chunks:
+        await resources.aclose()
         lease.release()
         response = ChatResponse(answer=NO_CONTEXT_ANSWER)
         return _sse_response(_replay_events(response, cached=False))
@@ -476,7 +582,7 @@ async def chat_stream(
         parts: list[str] = []
         try:
             yield _sse("sources", sources_payload)
-            async for delta in runtime.agent.stream_answer(
+            async for delta in resources.agent.stream_answer(
                 payload.question,
                 chunks,
                 history,
@@ -504,13 +610,13 @@ async def chat_stream(
             )
             yield _sse("error", {"detail": _stream_error_detail(exc)})
         finally:
-            lease.release()
+            await _release_stream_resources(lease, resources)
 
     return StreamingResponse(
         events(),
         media_type="text/event-stream",
         headers=SSE_HEADERS,
-        background=BackgroundTask(lease.release),
+        background=BackgroundTask(_release_stream_resources, lease, resources),
     )
 
 

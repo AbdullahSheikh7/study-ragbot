@@ -29,12 +29,16 @@ class FakeStore:
         self.search_calls: list[tuple[str, str, int]] = []
         self.indexed: tuple[str, list] | None = None
 
-    async def search(self, domain: str, query: str, top_k: int) -> list[RetrievedChunk]:
+    async def search(
+        self, domain: str, query: str, top_k: int, embedder=None
+    ) -> list[RetrievedChunk]:
         self.search_calls.append((domain, query, top_k))
+        self.last_embedder = embedder
         return self.chunks[:top_k]
 
-    async def index_chunks(self, domain: str, chunks: list) -> int:
+    async def index_chunks(self, domain: str, chunks: list, embedder=None) -> int:
         self.indexed = (domain, chunks)
+        self.last_embedder = embedder
         return len(chunks)
 
     async def domain_stats(self, domain: str) -> tuple[int, int]:
@@ -324,3 +328,69 @@ def test_stats_requires_auth_and_reports_counts():
             client.get("/stats", params={"domain": "Bad Domain!"}, headers=AUTH).status_code
             == 400
         )
+
+
+def test_gemini_key_can_come_from_request_header(monkeypatch):
+    import app.api as api_module
+
+    async def fake_embedder(texts: list[str]) -> list[list[float]]:
+        return [[1.0, 0.0] for _ in texts]
+
+    monkeypatch.setattr(
+        api_module,
+        "_make_gemini_resources",
+        lambda settings, api_key: api_module.RequestGemini(
+            fake_embedder, FakeAgent()
+        ),
+    )
+    client, _, store, _ = make_client(chunks=sample_chunks(), gemini_api_key="")
+    with client:
+        missing_key = client.post(
+            "/chat",
+            json={"question": "What is a cell?", "domain": "biology"},
+            headers=AUTH,
+        )
+        assert missing_key.status_code == 400
+        assert "Gemini API key" in missing_key.json()["detail"]
+
+        response = client.post(
+            "/chat",
+            json={"question": "What is a cell?", "domain": "biology"},
+            headers={**AUTH, "X-Gemini-API-Key": "browser-key"},
+        )
+        assert response.status_code == 200
+        assert response.json()["sources"][0]["source"] == "notes.txt"
+        assert store.last_embedder is fake_embedder
+
+
+def test_ingest_requires_gemini_key_when_missing_everywhere():
+    client, _, _, _ = make_client(gemini_api_key="")
+    with client:
+        response = client.post(
+            "/ingest",
+            headers=AUTH,
+            data={"domain": "biology"},
+            files=[("files", ("notes.txt", b"Cells are the basic unit of life.", "text/plain"))],
+        )
+        assert response.status_code == 400
+        assert "Gemini API key" in response.json()["detail"]
+
+
+def test_empty_api_key_disables_auth_and_allows_keyless_requests():
+    client, _, store, agent = make_client(chunks=sample_chunks(), api_key="")
+    with client:
+        assert client.get("/health").status_code == 200
+        stats = client.get("/stats", params={"domain": "biology"})
+        assert stats.status_code == 200
+        chat = client.post(
+            "/chat",
+            json={"question": "What is a cell?", "domain": "biology"},
+        )
+        assert chat.status_code == 200
+        assert agent.calls == 1
+        ingest = client.post(
+            "/ingest",
+            data={"domain": "biology"},
+            files=[("files", ("notes.txt", b"Cells are the basic unit of life.", "text/plain"))],
+        )
+        assert ingest.status_code == 200
