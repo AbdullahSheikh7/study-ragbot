@@ -5,7 +5,7 @@ description = "Add your description here"
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
-    "fastapi[standard]>=0.170.6",
+    "fastapi[standard]>=0.170.7",
     "openai-agents>=0.30.0",
     "pinecone>=11.1.0",
     "pypdf>=7.4.2",
