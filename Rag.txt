@@ -1,2 +1,0 @@
-create a rag based system for any domain 
-user that can use is 10,000 with 3k QPS
