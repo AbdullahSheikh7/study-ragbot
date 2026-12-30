@@ -9,5 +9,4 @@ dependencies = [
     "openai-agents>=0.30.0",
     "pinecone>=11.1.0",
     "pypdf>=7.4.2",
-    "streamlit>=1.69.0",
 ]

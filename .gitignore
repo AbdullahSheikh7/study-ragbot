@@ -15,3 +15,5 @@ wheels/
 
 # Streamlit secrets
 .streamlit/secrets.toml
+
+frontend
