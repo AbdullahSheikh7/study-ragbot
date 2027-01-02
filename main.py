@@ -87,10 +87,7 @@ def _render_domain_stats(
     except httpx.HTTPError:
         return
     if response.status_code == 401:
-        st.sidebar.warning(
-            "Backend rejected the credential. Check the selected Backend API key "
-            "or Gemini API key."
-        )
+        st.sidebar.warning("Invalid Backend API key or Gemini API key.")
         return
     if not response.is_success:
         return
@@ -99,8 +96,7 @@ def _render_domain_stats(
     files = int(result["files"])
     if chunks == 0:
         st.sidebar.warning(
-            f"No documents indexed for '{result['domain']}' yet. "
-            "Upload files and click 'Ingest documents'."
+            f"No documents ingested for '{result['domain']}' yet."
         )
     else:
         st.sidebar.caption(
@@ -109,19 +105,16 @@ def _render_domain_stats(
 
 
 st.title("RAG Bot")
-st.caption("Upload documents for a domain, then ask questions grounded in those documents.")
+st.caption("Upload a document, ingest it, then ask AI.")
 
-st.sidebar.markdown("### Backend API")
-st.sidebar.caption(
-    "Start the FastAPI backend first (`uv run fastapi dev main.py`). "
-    "Set its URL below and choose one credential: the backend API key or "
-    "your Gemini API key."
+st.sidebar.markdown(
+    "Enter either a Backend API key or a Gemini API key. "
+    "First select a domain, upload a document, ingest it, then ask AI."
 )
 
 api_url = st.sidebar.text_input(
     "Backend API URL",
     value=_config_value("RAGBOT_API_URL", "http://127.0.0.1:8000"),
-    help="URL of the running FastAPI backend, e.g. http://127.0.0.1:8000",
 ).rstrip("/")
 
 configured_api_key = _config_value("RAGBOT_API_KEY")
@@ -137,21 +130,12 @@ auth_mode = st.sidebar.segmented_control(
     default=default_auth_mode,
     selection_mode="single",
     key="auth_mode",
-    help=(
-        "Choose one. The backend API key uses the backend's GEMINI_API_KEY; "
-        "the Gemini API key authenticates the request and is used for "
-        "embeddings and answers without a backend API key."
-    ),
 ) or default_auth_mode
 if auth_mode == "Backend API key":
     api_key = st.sidebar.text_input(
         "Backend API key",
         value=configured_api_key,
         type="password",
-        help=(
-            "Must match API_KEY in the backend .env (not GEMINI_API_KEY). "
-            "Leave empty if the backend has no API_KEY set."
-        ),
     )
     gemini_api_key = ""
 else:
@@ -160,14 +144,8 @@ else:
         "Gemini API key",
         value=configured_gemini_key,
         type="password",
-        help=(
-            "Used for embeddings and answers, and also authenticates the "
-            "request. No backend API key is needed."
-        ),
     )
 request_headers = _request_headers(auth_mode, api_key, gemini_api_key)
-if not api_url:
-    st.sidebar.info("Enter the Backend API URL to connect to the backend.")
 domain = st.sidebar.text_input(
     "Domain",
     key="domain",
@@ -175,16 +153,12 @@ domain = st.sidebar.text_input(
 ).strip().lower()
 domain_valid = bool(DOMAIN_RE.fullmatch(domain))
 if not domain_valid:
-    st.sidebar.error("Use 1-64 lowercase letters, numbers, '-' or '_'.")
+    st.sidebar.error("Enter a valid domain.")
 
 uploaded_files = st.sidebar.file_uploader(
     "Documents",
     type=["txt", "md", "markdown", "pdf", "doc", "docx", "ppt", "pptx"],
     accept_multiple_files=True,
-    help=(
-        "UTF-8 text/markdown, PDF, Word, or PowerPoint. "
-        "Changing the domain clears this chat."
-    ),
 )
 
 ingest_clicked = st.sidebar.button(
@@ -228,9 +202,9 @@ for message in st.session_state.messages:
 prompt = st.chat_input("Ask a question about this domain...")
 if prompt:
     if not api_url:
-        st.error("Enter the Backend API URL in the sidebar first.")
+        st.error("Enter the Backend API URL first.")
     elif not domain_valid:
-        st.error("Fix the domain name in the sidebar first.")
+        st.error("Enter a valid domain first.")
     else:
         st.session_state.messages.append({"role": "user", "content": prompt})
         with st.chat_message("user"):
