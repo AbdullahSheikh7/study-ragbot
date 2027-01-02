@@ -8,7 +8,7 @@ from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from agents import ModelTimeoutError
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile
@@ -67,6 +67,19 @@ class Runtime:
     limiter: RateLimiter
     cache: TTLCache[ChatResponse]
     slots: asyncio.Semaphore
+
+
+@dataclass(frozen=True, slots=True)
+class RequestCredential:
+    kind: Literal["open", "api_key", "gemini"]
+    api_key: str = ""
+    gemini_api_key: str | None = None
+
+    @property
+    def limit_token(self) -> str:
+        if self.kind == "api_key":
+            return self.api_key
+        return self.gemini_api_key or ""
 
 
 class SlotLease:
@@ -136,7 +149,7 @@ def _request_gemini(
             status_code=400,
             detail=(
                 "Gemini API key is required. Set GEMINI_API_KEY on the backend "
-                "or enter it in the sidebar."
+                "or supply it in the X-Gemini-API-Key header."
             ),
         )
     if key == env_key:
@@ -203,20 +216,32 @@ def _validate_settings(settings: Settings) -> None:
 async def require_api_key(
     request: Request,
     x_api_key: Annotated[str | None, Header(alias="X-API-Key")] = None,
-) -> str:
+    x_gemini_api_key: Annotated[str | None, Header(alias="X-Gemini-API-Key")] = None,
+) -> RequestCredential:
+    """Accept a valid backend API key or a caller-supplied Gemini API key.
+
+    A Gemini key only authenticates the request; the provider validates it when
+    the key is used for embeddings or answer generation.
+    """
     runtime: Runtime = request.app.state.runtime
     expected = runtime.settings.api_key.strip()
+    supplied = x_api_key or ""
+    gemini_key = (x_gemini_api_key or "").strip() or None
     if not expected:
-        return ""
-    if not x_api_key or not secrets.compare_digest(
-        x_api_key.encode("utf-8"), expected.encode("utf-8")
+        return RequestCredential(kind="open", gemini_api_key=gemini_key)
+    if supplied and secrets.compare_digest(
+        supplied.encode("utf-8"), expected.encode("utf-8")
     ):
-        raise HTTPException(
-            status_code=401,
-            detail="Invalid or missing API key.",
-            headers={"WWW-Authenticate": "ApiKey"},
+        return RequestCredential(
+            kind="api_key", api_key=supplied, gemini_api_key=gemini_key
         )
-    return x_api_key
+    if gemini_key:
+        return RequestCredential(kind="gemini", gemini_api_key=gemini_key)
+    raise HTTPException(
+        status_code=401,
+        detail="Invalid or missing API key.",
+        headers={"WWW-Authenticate": "ApiKey"},
+    )
 
 
 def _source_infos(chunks: list[RetrievedChunk]) -> list[SourceInfo]:
@@ -232,16 +257,32 @@ def _source_infos(chunks: list[RetrievedChunk]) -> list[SourceInfo]:
     ]
 
 
-def _cache_key(settings: Settings, domain: str, question: str) -> str:
+def _effective_gemini_key(
+    settings: Settings, credential: RequestCredential
+) -> str:
+    return (credential.gemini_api_key or settings.gemini_api_key).strip()
+
+
+def _cache_key(
+    settings: Settings, domain: str, question: str, gemini_key: str
+) -> str:
     normalized = " ".join(question.lower().split())
-    raw = f"{settings.gemini_model}\0{settings.embedding_model}\0{domain}\0{normalized}"
+    key_digest = hashlib.sha256(gemini_key.encode("utf-8")).hexdigest()
+    raw = (
+        f"{settings.gemini_model}\0{settings.embedding_model}\0"
+        f"{key_digest}\0{domain}\0{normalized}"
+    )
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
-def _client_key(api_key: str, payload: ChatRequest, request: Request) -> str:
+def _client_key(
+    credential: RequestCredential, payload: ChatRequest, request: Request
+) -> str:
     host = request.client.host if request.client else "unknown"
     identity = payload.user_id or host
-    key_digest = hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:16]
+    key_digest = hashlib.sha256(
+        credential.limit_token.encode("utf-8")
+    ).hexdigest()[:16]
     return f"{key_digest}:{identity}"
 
 
@@ -249,7 +290,7 @@ def _preflight(
     runtime: Runtime,
     payload: ChatRequest,
     request: Request,
-    api_key: str,
+    credential: RequestCredential,
 ) -> tuple[list[HistoryMessage], str | None]:
     settings = runtime.settings
     if len(payload.question) > settings.max_question_chars:
@@ -258,7 +299,7 @@ def _preflight(
             detail=f"Question must be at most {settings.max_question_chars} characters.",
         )
 
-    retry_after = runtime.limiter.hit(_client_key(api_key, payload, request))
+    retry_after = runtime.limiter.hit(_client_key(credential, payload, request))
     if retry_after is not None:
         raise HTTPException(
             status_code=429,
@@ -270,7 +311,14 @@ def _preflight(
         history = list(payload.history[-settings.max_history_messages :])
     else:
         history = []
-    cache_key = None if history else _cache_key(settings, payload.domain, payload.question)
+    cache_key = None
+    if not history:
+        cache_key = _cache_key(
+            settings,
+            payload.domain,
+            payload.question,
+            _effective_gemini_key(settings, credential),
+        )
     return history, cache_key
 
 
@@ -396,8 +444,7 @@ async def ingest(
     request: Request,
     domain: Annotated[str, Form()],
     files: Annotated[list[UploadFile], File()],
-    _api_key: Annotated[str, Depends(require_api_key)],
-    x_gemini_api_key: Annotated[str | None, Header(alias="X-Gemini-API-Key")] = None,
+    credential: Annotated[RequestCredential, Depends(require_api_key)],
 ) -> IngestResponse:
     runtime: Runtime = request.app.state.runtime
     settings = runtime.settings
@@ -435,7 +482,7 @@ async def ingest(
     except DocumentError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    resources = _request_gemini(runtime, x_gemini_api_key)
+    resources = _request_gemini(runtime, credential.gemini_api_key)
     try:
         if resources.embedder is None:
             indexed = await runtime.store.index_chunks(normalized_domain, chunks)
@@ -461,7 +508,7 @@ async def ingest(
 
 async def stats(
     request: Request,
-    _api_key: Annotated[str, Depends(require_api_key)],
+    _credential: Annotated[RequestCredential, Depends(require_api_key)],
     domain: str = Query(default="general"),
 ) -> DomainStatsResponse:
     runtime: Runtime = request.app.state.runtime
@@ -484,12 +531,11 @@ async def stats(
 async def chat(
     payload: ChatRequest,
     request: Request,
-    api_key: Annotated[str, Depends(require_api_key)],
-    x_gemini_api_key: Annotated[str | None, Header(alias="X-Gemini-API-Key")] = None,
+    credential: Annotated[RequestCredential, Depends(require_api_key)],
 ) -> ChatResponse:
     runtime: Runtime = request.app.state.runtime
     settings = runtime.settings
-    history, cache_key = _preflight(runtime, payload, request, api_key)
+    history, cache_key = _preflight(runtime, payload, request, credential)
 
     if cache_key is not None:
         cached = runtime.cache.get(cache_key)
@@ -499,7 +545,7 @@ async def chat(
     lease = await _acquire_slot(runtime)
     resources: RequestGemini | None = None
     try:
-        resources = _request_gemini(runtime, x_gemini_api_key)
+        resources = _request_gemini(runtime, credential.gemini_api_key)
         if resources.embedder is None:
             chunks = await runtime.store.search(payload.domain, payload.question, settings.top_k)
         else:
@@ -538,12 +584,11 @@ async def chat(
 async def chat_stream(
     payload: ChatRequest,
     request: Request,
-    api_key: Annotated[str, Depends(require_api_key)],
-    x_gemini_api_key: Annotated[str | None, Header(alias="X-Gemini-API-Key")] = None,
+    credential: Annotated[RequestCredential, Depends(require_api_key)],
 ) -> StreamingResponse:
     runtime: Runtime = request.app.state.runtime
     settings = runtime.settings
-    history, cache_key = _preflight(runtime, payload, request, api_key)
+    history, cache_key = _preflight(runtime, payload, request, credential)
 
     if cache_key is not None:
         cached = runtime.cache.get(cache_key)
@@ -553,7 +598,7 @@ async def chat_stream(
     lease = await _acquire_slot(runtime)
     resources: RequestGemini | None = None
     try:
-        resources = _request_gemini(runtime, x_gemini_api_key)
+        resources = _request_gemini(runtime, credential.gemini_api_key)
         if resources.embedder is None:
             chunks = await runtime.store.search(payload.domain, payload.question, settings.top_k)
         else:

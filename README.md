@@ -59,7 +59,7 @@ API_KEY=change-me-to-a-long-random-secret
   - **Dimension:** `EMBEDDING_DIMENSION` (default `3072`, matching `gemini-embedding-001`)
   - **Cloud/region:** `PINECONE_CLOUD` (default `aws`) and `PINECONE_REGION` (default `us-east-1`)
   - If the index already exists, it is reused as-is. Make sure an existing index has the right dimension and cosine metric.
-- `API_KEY` is the app's own secret for the `X-API-Key` header. It is optional for local use: if left empty, the backend starts normally and disables API-key authentication, so leave the sidebar **Backend API key** empty too. Set it to a strong secret before exposing the backend publicly.
+- `API_KEY` is the app's own secret for the `X-API-Key` header. It is optional for local use: if left empty, the backend starts normally and disables API-key authentication, so leave the sidebar **Backend API key** empty too. Set it to a strong secret before exposing the backend publicly. Protected routes also accept a caller-supplied Gemini key in `X-Gemini-API-Key` as an alternative credential, so users with their own Gemini key do not need the backend API key.
 - `GEMINI_API_KEY` is **optional on the backend**. It is only used by the backend to call Gemini. If you leave it empty here, enter the key in the Streamlit sidebar **Gemini API key** field instead; the UI forwards it to the backend in the `X-Gemini-API-Key` header.
 
 > Do not use `GEMINI_API_KEY` as the Backend API key. They are separate values.
@@ -107,9 +107,16 @@ uv run fastapi run main.py
 
 ### API overview
 
-When `API_KEY` is set on the backend, all protected routes require the header `X-API-Key: <API_KEY>`. If `API_KEY` is empty, authentication is disabled and no `X-API-Key` header is needed.
+When `API_KEY` is set on the backend, protected routes accept **either**:
 
-`/ingest`, `/chat`, and `/chat/stream` also need a Gemini API key. The backend uses `GEMINI_API_KEY` from `.env` if it is set; otherwise (or to override it) send the key in the `X-Gemini-API-Key` header. If neither is provided, the backend returns `400` with a clear message. `/stats` does not need a Gemini key.
+- `X-API-Key: <API_KEY>` — the backend API key, or
+- `X-Gemini-API-Key: <GEMINI_KEY>` — a user-supplied Gemini key.
+
+If `API_KEY` is empty, authentication is disabled and no credential header is needed. When a Gemini key is supplied in `X-Gemini-API-Key`, it is used for that request's embeddings and answer generation even when `GEMINI_API_KEY` is configured on the backend; no backend API key is required.
+
+`/ingest`, `/chat`, and `/chat/stream` need a Gemini API key from either the request header or `GEMINI_API_KEY` in `.env`. If neither is provided, the backend returns `400` with a clear message. `/stats` does not call Gemini, but accepts the same alternative headers as the other protected routes. The answer cache and rate-limit buckets are kept separate per Gemini key.
+
+Supported upload formats: `.txt`, `.md`, `.markdown`, `.pdf`, `.doc`, `.docx`, `.ppt`, `.pptx`. Office documents are parsed with pure-Python extractors (no LibreOffice required); slide numbers are stored as page metadata, while Word documents use no page number.
 
 | Method | Path | Purpose |
 | --- | --- | --- |
@@ -151,7 +158,7 @@ Streamlit opens at **http://localhost:8501**.
 2. Enter **Backend API key** = the `API_KEY` value from `.env` (leave empty if `API_KEY` is not set on the backend).
 3. Enter **Gemini API key** if `GEMINI_API_KEY` is not set on the backend. If it is set on the backend, you can leave this empty.
 4. Enter a **Domain** (for example `biology`). Use lowercase letters, numbers, `-`, or `_`.
-5. Upload `.txt`, `.md`, or `.pdf` files.
+5. Upload `.txt`, `.md`, `.markdown`, `.pdf`, `.doc`, `.docx`, `.ppt`, or `.pptx` files.
 6. Click **Ingest documents** and wait for:
    `Indexed N chunks from X file(s) into 'biology'.`
 7. Ask questions in the chat. Use the same domain as the ingested documents.
@@ -205,7 +212,7 @@ The UI reads `RAGBOT_API_URL`, `RAGBOT_API_KEY`, and `GEMINI_API_KEY` from Strea
   Check `PINECONE_API_KEY`, `PINECONE_INDEX_NAME`, `PINECONE_CLOUD`, `PINECONE_REGION`, and `EMBEDDING_DIMENSION` in the backend `.env`. The backend creates a missing index automatically; if creation fails, check your Pinecone plan/region and API key permissions. An existing index must have dimension `3072` with metric `cosine`.
 
 - **`HTTP 401` from the backend**  
-  The **Backend API key** in the Streamlit sidebar does not match `API_KEY` in the backend `.env`. Leave both empty only if you intend to disable authentication.
+  Send either the **Backend API key** matching `API_KEY` in the backend `.env` or a non-empty Gemini key in `X-Gemini-API-Key`. Leave both empty only if you intend to disable authentication.
 
 - **`HTTP 400` saying Gemini API key is required**  
   Set `GEMINI_API_KEY` in the backend `.env`, or enter the Gemini API key in the Streamlit sidebar.
@@ -229,6 +236,7 @@ app/
   agent.py     Gemini-backed Agents SDK model and streaming
   config.py    Environment settings
   rag.py       Document parsing, chunking, embeddings, Pinecone storage
+  office.py    DOCX/DOC/PPTX/PPT text extraction
   schemas.py   Pydantic request/response models
   limits.py    Rate limiting, concurrency, TTL cache
   ui.py        Streamlit frontend

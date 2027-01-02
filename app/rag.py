@@ -14,8 +14,9 @@ from pinecone.errors import NotFoundError
 from pypdf import PdfReader
 
 from .config import Settings
+from .office import OFFICE_EXTENSIONS, OfficeExtractionError, extract_office_pages
 
-SUPPORTED_EXTENSIONS = {".txt", ".md", ".markdown", ".pdf"}
+SUPPORTED_EXTENSIONS = {".txt", ".md", ".markdown", ".pdf"} | set(OFFICE_EXTENSIONS)
 _WHITESPACE_RE = re.compile(r"[ \t]+")
 _MANY_NEWLINES_RE = re.compile(r"\n{3,}")
 
@@ -168,10 +169,17 @@ def chunk_document(filename: str, data: bytes, settings: Settings) -> list[Chunk
     if suffix not in SUPPORTED_EXTENSIONS:
         raise DocumentError(
             f"Unsupported file type '{suffix or '(none)'}'. "
-            "Upload .txt, .md, .markdown or .pdf files."
+            "Upload .txt, .md, .markdown, .pdf, .doc, .docx, .ppt or .pptx files."
         )
 
-    if suffix == ".pdf":
+    if suffix in OFFICE_EXTENSIONS:
+        try:
+            pages = extract_office_pages(
+                source, data, max_file_size=settings.max_file_bytes
+            )
+        except OfficeExtractionError as exc:
+            raise DocumentError(str(exc)) from exc
+    elif suffix == ".pdf":
         try:
             reader = PdfReader(io.BytesIO(data))
             if reader.is_encrypted:

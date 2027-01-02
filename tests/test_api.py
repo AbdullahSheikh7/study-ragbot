@@ -406,3 +406,126 @@ def test_app_starts_without_pinecone_key_and_reports_configuration_error():
         response = client.get("/stats", params={"domain": "biology"})
         assert response.status_code == 503
         assert "PINECONE_API_KEY" in response.json()["detail"]
+
+
+def _install_fake_gemini(monkeypatch):
+    import app.api as api_module
+
+    created_keys: list[str] = []
+
+    async def fake_embedder(texts: list[str]) -> list[list[float]]:
+        return [[1.0, 0.0] for _ in texts]
+
+    def fake_make(settings, api_key):
+        created_keys.append(api_key)
+        return api_module.RequestGemini(fake_embedder, FakeAgent())
+
+    monkeypatch.setattr(api_module, "_make_gemini_resources", fake_make)
+    return created_keys, fake_embedder
+
+
+def test_gemini_key_alone_authorizes_protected_routes(monkeypatch):
+    created_keys, fake_embedder = _install_fake_gemini(monkeypatch)
+    client, _, store, env_agent = make_client(chunks=sample_chunks())
+    browser_headers = {"X-Gemini-API-Key": "browser-key"}
+
+    with client:
+        chat = client.post(
+            "/chat",
+            json={"question": "How do cells store energy?", "domain": "biology"},
+            headers=browser_headers,
+        )
+        assert chat.status_code == 200
+        assert chat.json()["answer"] == "Answer about How do cells store energy? [1]"
+        assert store.last_embedder is fake_embedder
+
+        stream = client.post(
+            "/chat/stream",
+            json={"question": "What do chloroplasts do?", "domain": "biology"},
+            headers=browser_headers,
+        )
+        assert stream.status_code == 200
+        events = parse_sse(stream.text)
+        tokens = "".join(data for name, data in events if name == "token")
+        assert tokens == "Streamed answer [1]"
+
+        ingest = client.post(
+            "/ingest",
+            headers=browser_headers,
+            data={"domain": "biology"},
+            files=[("files", ("notes.txt", b"Cells store energy.", "text/plain"))],
+        )
+        assert ingest.status_code == 200
+        assert store.last_embedder is fake_embedder
+
+        stats = client.get(
+            "/stats", params={"domain": "biology"}, headers=browser_headers
+        )
+        assert stats.status_code == 200
+        assert stats.json() == {"domain": "biology", "chunks": 3, "files": 2}
+
+    assert created_keys == ["browser-key", "browser-key", "browser-key"]
+    assert env_agent.calls == 0
+    assert env_agent.stream_calls == 0
+
+
+def test_gemini_keys_do_not_share_cache_with_each_other_or_backend_key(monkeypatch):
+    created_keys, _ = _install_fake_gemini(monkeypatch)
+    client, _, _, env_agent = make_client(chunks=sample_chunks())
+    payload = {"question": "What is a cell?", "domain": "biology"}
+
+    with client:
+        first = client.post("/chat", json=payload, headers=AUTH)
+        assert first.status_code == 200
+        assert first.json()["cached"] is False
+        assert env_agent.calls == 1
+
+        backend_cached = client.post("/chat", json=payload, headers=AUTH)
+        assert backend_cached.json()["cached"] is True
+        assert env_agent.calls == 1
+
+        browser = client.post(
+            "/chat",
+            json=payload,
+            headers={"X-Gemini-API-Key": "browser-key"},
+        )
+        assert browser.status_code == 200
+        assert browser.json()["cached"] is False
+        assert created_keys == ["browser-key"]
+        assert env_agent.calls == 1
+
+        browser_cached = client.post(
+            "/chat",
+            json=payload,
+            headers={"X-Gemini-API-Key": "browser-key"},
+        )
+        assert browser_cached.json()["cached"] is True
+        assert created_keys == ["browser-key"]
+
+        other = client.post(
+            "/chat",
+            json=payload,
+            headers={"X-Gemini-API-Key": "other-browser-key"},
+        )
+        assert other.json()["cached"] is False
+        assert created_keys == ["browser-key", "other-browser-key"]
+
+
+def test_blank_gemini_header_does_not_bypass_api_key():
+    client, _, _, _ = make_client(chunks=sample_chunks())
+    payload = {"question": "What is a cell?", "domain": "biology"}
+    with client:
+        assert (
+            client.post(
+                "/chat", json=payload, headers={"X-Gemini-API-Key": "   "}
+            ).status_code
+            == 401
+        )
+        assert (
+            client.get(
+                "/stats",
+                params={"domain": "biology"},
+                headers={"X-Gemini-API-Key": "\t"},
+            ).status_code
+            == 401
+        )

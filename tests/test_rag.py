@@ -1,7 +1,9 @@
 import copy
 import hashlib
+import io
 import math
 import re
+import zipfile
 from types import SimpleNamespace
 
 import pytest
@@ -9,6 +11,7 @@ from pinecone.errors import NotFoundError
 
 from app.config import Settings
 from app.rag import (
+    SUPPORTED_EXTENSIONS,
     Chunk,
     DocumentError,
     RagStore,
@@ -19,6 +22,66 @@ from app.rag import (
 )
 
 DIM = 64
+
+_WORD_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+_PRESENTATION_NS = "http://schemas.openxmlformats.org/presentationml/2006/main"
+_DRAWING_NS = "http://schemas.openxmlformats.org/drawingml/2006/main"
+_OFFICE_REL_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+_PACKAGE_REL_NS = "http://schemas.openxmlformats.org/package/2006/relationships"
+
+
+def _zip_bytes(parts: dict[str, str]) -> bytes:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+        for name, content in parts.items():
+            archive.writestr(name, content)
+    return buffer.getvalue()
+
+
+def _docx_bytes() -> bytes:
+    document = (
+        f'<w:document xmlns:w="{_WORD_NS}"><w:body>'
+        "<w:p><w:r><w:t>Cells are the basic unit of life.</w:t></w:r></w:p>"
+        "<w:tbl><w:tr><w:tc><w:p><w:r><w:t>Nucleus</w:t></w:r></w:p></w:tc>"
+        "</w:tr></w:tbl>"
+        "</w:body></w:document>"
+    )
+    return _zip_bytes({"word/document.xml": document})
+
+
+def _pptx_bytes() -> bytes:
+    slides = [
+        "Chloroplasts capture energy from sunlight.",
+        "Mitochondria release energy from nutrients.",
+    ]
+    parts = {
+        "ppt/presentation.xml": (
+            f'<p:presentation xmlns:p="{_PRESENTATION_NS}" '
+            f'xmlns:r="{_OFFICE_REL_NS}"><p:sldIdLst>'
+            '<p:sldId id="256" r:id="rId1"/>'
+            '<p:sldId id="257" r:id="rId2"/>'
+            "</p:sldIdLst></p:presentation>"
+        ),
+        "ppt/_rels/presentation.xml.rels": (
+            f'<Relationships xmlns="{_PACKAGE_REL_NS}">'
+            '<Relationship Id="rId1" '
+            'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" '
+            'Target="slides/slide1.xml"/>'
+            '<Relationship Id="rId2" '
+            'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" '
+            'Target="slides/slide2.xml"/>'
+            "</Relationships>"
+        ),
+    }
+    for number, text in enumerate(slides, start=1):
+        parts[f"ppt/slides/slide{number}.xml"] = (
+            f'<p:sld xmlns:p="{_PRESENTATION_NS}" xmlns:a="{_DRAWING_NS}">'
+            "<p:spTree><p:sp><p:nvSpPr><p:nvPr/></p:nvSpPr>"
+            "<p:txBody><a:p><a:r>"
+            f"<a:t>{text}</a:t>"
+            "</a:r></a:p></p:txBody></p:sp></p:spTree></p:sld>"
+        )
+    return _zip_bytes(parts)
 
 
 def _embed_one(text: str) -> list[float]:
@@ -164,6 +227,38 @@ def test_chunk_document_rejects_bad_input():
         chunk_document("notes.txt", b"\xff\xfe\x00", settings)
     with pytest.raises(DocumentError, match="No extractable text"):
         chunk_document("empty.txt", b"   \n\n", settings)
+
+
+def test_chunk_document_extracts_docx_text_and_tables():
+    settings = Settings(_env_file=None)
+    chunks = chunk_document("biology.docx", _docx_bytes(), settings)
+
+    assert chunks
+    assert all(chunk.source == "biology.docx" for chunk in chunks)
+    assert all(chunk.page is None for chunk in chunks)
+    assert [chunk.chunk_index for chunk in chunks] == list(range(len(chunks)))
+    text = " ".join(chunk.text for chunk in chunks)
+    assert "Cells are the basic unit of life." in text
+    assert "Nucleus" in text
+
+
+def test_chunk_document_extracts_pptx_slides_with_page_numbers():
+    settings = Settings(_env_file=None)
+    chunks = chunk_document("slides.pptx", _pptx_bytes(), settings)
+
+    assert {chunk.page for chunk in chunks} == {1, 2}
+    by_page = {chunk.page: chunk.text for chunk in chunks}
+    assert "Chloroplasts" in by_page[1]
+    assert "Mitochondria" in by_page[2]
+    assert all(chunk.source == "slides.pptx" for chunk in chunks)
+
+
+def test_office_extensions_are_supported_and_bad_files_are_reported():
+    settings = Settings(_env_file=None)
+    assert {".doc", ".docx", ".ppt", ".pptx"} <= SUPPORTED_EXTENSIONS
+    for filename in ("notes.doc", "slides.ppt"):
+        with pytest.raises(DocumentError, match="Could not read Office document"):
+            chunk_document(filename, b"not an Office document", settings)
 
 
 async def test_index_is_idempotent_and_replaces_stale_chunks(store, index):
