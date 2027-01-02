@@ -64,30 +64,32 @@ def _config_value(name: str, default: str = "") -> str:
     return str(value)
 
 
-def _request_headers(api_key: str, gemini_api_key: str) -> dict[str, str]:
-    headers: dict[str, str] = {}
-    if api_key:
-        headers["X-API-Key"] = api_key
-    if gemini_api_key:
-        headers["X-Gemini-API-Key"] = gemini_api_key
-    return headers
+def _request_headers(
+    auth_mode: str, api_key: str, gemini_api_key: str
+) -> dict[str, str]:
+    if auth_mode == "Gemini API key":
+        return {"X-Gemini-API-Key": gemini_api_key} if gemini_api_key else {}
+    return {"X-API-Key": api_key} if api_key else {}
 
 
-def _render_domain_stats(api_url: str, api_key: str, domain: str, domain_valid: bool) -> None:
+def _render_domain_stats(
+    api_url: str, headers: dict[str, str], domain: str, domain_valid: bool
+) -> None:
     if not api_url or not domain_valid:
         return
     try:
         response = httpx.get(
             f"{api_url}/stats",
             params={"domain": domain},
-            headers=_request_headers(api_key, ""),
+            headers=headers,
             timeout=httpx.Timeout(10.0, connect=5.0),
         )
     except httpx.HTTPError:
         return
     if response.status_code == 401:
         st.sidebar.warning(
-            "Backend rejected the API key. Use API_KEY from the backend .env."
+            "Backend rejected the credential. Check the selected Backend API key "
+            "or Gemini API key."
         )
         return
     if not response.is_success:
@@ -112,8 +114,8 @@ st.caption("Upload documents for a domain, then ask questions grounded in those 
 st.sidebar.markdown("### Backend API")
 st.sidebar.caption(
     "Start the FastAPI backend first (`uv run fastapi dev main.py`). "
-    "Set its URL and API key below, or via `RAGBOT_API_URL` / `RAGBOT_API_KEY` "
-    "in Streamlit secrets or environment variables."
+    "Set its URL below and choose one credential: the backend API key or "
+    "your Gemini API key."
 )
 
 api_url = st.sidebar.text_input(
@@ -121,24 +123,49 @@ api_url = st.sidebar.text_input(
     value=_config_value("RAGBOT_API_URL", "http://127.0.0.1:8000"),
     help="URL of the running FastAPI backend, e.g. http://127.0.0.1:8000",
 ).rstrip("/")
-api_key = st.sidebar.text_input(
-    "Backend API key",
-    value=_config_value("RAGBOT_API_KEY"),
-    type="password",
-    help=(
-        "Must match API_KEY in the backend .env (not GEMINI_API_KEY). "
-        "Leave empty if the backend has no API_KEY set."
-    ),
+
+configured_api_key = _config_value("RAGBOT_API_KEY")
+configured_gemini_key = _config_value("GEMINI_API_KEY")
+default_auth_mode = (
+    "Gemini API key"
+    if configured_gemini_key and not configured_api_key
+    else "Backend API key"
 )
-gemini_api_key = st.sidebar.text_input(
-    "Gemini API key",
-    value=_config_value("GEMINI_API_KEY"),
-    type="password",
+auth_mode = st.sidebar.segmented_control(
+    "Credential",
+    options=("Backend API key", "Gemini API key"),
+    default=default_auth_mode,
+    selection_mode="single",
+    key="auth_mode",
     help=(
-        "Used by the backend for embeddings and answers. Optional if "
-        "GEMINI_API_KEY is set on the backend."
+        "Choose one. The backend API key uses the backend's GEMINI_API_KEY; "
+        "the Gemini API key authenticates the request and is used for "
+        "embeddings and answers without a backend API key."
     ),
-)
+) or default_auth_mode
+if auth_mode == "Backend API key":
+    api_key = st.sidebar.text_input(
+        "Backend API key",
+        value=configured_api_key,
+        type="password",
+        help=(
+            "Must match API_KEY in the backend .env (not GEMINI_API_KEY). "
+            "Leave empty if the backend has no API_KEY set."
+        ),
+    )
+    gemini_api_key = ""
+else:
+    api_key = ""
+    gemini_api_key = st.sidebar.text_input(
+        "Gemini API key",
+        value=configured_gemini_key,
+        type="password",
+        help=(
+            "Used for embeddings and answers, and also authenticates the "
+            "request. No backend API key is needed."
+        ),
+    )
+request_headers = _request_headers(auth_mode, api_key, gemini_api_key)
 if not api_url:
     st.sidebar.info("Enter the Backend API URL to connect to the backend.")
 domain = st.sidebar.text_input(
@@ -152,9 +179,12 @@ if not domain_valid:
 
 uploaded_files = st.sidebar.file_uploader(
     "Documents",
-    type=["txt", "md", "markdown", "pdf"],
+    type=["txt", "md", "markdown", "pdf", "doc", "docx", "ppt", "pptx"],
     accept_multiple_files=True,
-    help="UTF-8 text/markdown or PDF. Changing the domain clears this chat.",
+    help=(
+        "UTF-8 text/markdown, PDF, Word, or PowerPoint. "
+        "Changing the domain clears this chat."
+    ),
 )
 
 ingest_clicked = st.sidebar.button(
@@ -171,7 +201,7 @@ if ingest_clicked and uploaded_files:
     try:
         response = httpx.post(
             f"{api_url}/ingest",
-            headers=_request_headers(api_key, gemini_api_key),
+            headers=request_headers,
             data={"domain": domain},
             files=files,
             timeout=httpx.Timeout(120.0, connect=10.0),
@@ -187,7 +217,7 @@ if ingest_clicked and uploaded_files:
     except httpx.HTTPError as exc:
         st.sidebar.error(f"Could not reach the API: {exc}")
 
-_render_domain_stats(api_url, api_key, domain, domain_valid)
+_render_domain_stats(api_url, request_headers, domain, domain_valid)
 
 for message in st.session_state.messages:
     with st.chat_message(message["role"]):
@@ -228,7 +258,7 @@ if prompt:
                 with httpx.stream(
                     "POST",
                     f"{api_url}/chat/stream",
-                    headers=_request_headers(api_key, gemini_api_key),
+                    headers=request_headers,
                     json=payload,
                     timeout=httpx.Timeout(120.0, connect=10.0),
                 ) as response:
