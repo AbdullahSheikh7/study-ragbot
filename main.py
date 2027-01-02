@@ -87,7 +87,6 @@ def _render_domain_stats(
     except httpx.HTTPError:
         return
     if response.status_code == 401:
-        st.sidebar.warning("Invalid Backend API key or Gemini API key.")
         return
     if not response.is_success:
         return
